@@ -32,19 +32,27 @@ A records file may keep part of its records in a module beside it
 (``from records.Synthesis_recent import RECENT``). Read from git, such a
 module is written into the text in place of its import
 (:func:`inline_imports`), so a snapshot stays one file that reads alone.
+
+A snapshot put into ``MetaData/`` by hand may not: the original copied with
+its import, or one stage's records under another stage's name. Each stage
+reads its newest *sound* snapshot (:func:`current_snapshots`); the others
+are passed over, never edited, and :func:`passed_over` says why.
 """
 
 from __future__ import annotations
 
 import ast
 import datetime as _dt
+import functools
 import json
 import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Union
+from typing import (
+    Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union,
+)
 
 METADATA_DIR = "MetaData"
 
@@ -92,17 +100,88 @@ def snapshots(root: Union[str, Path],
     return out
 
 
+def _stage_of(name: str) -> str:
+    """The stage a dict's name says, when it names a known one."""
+    from pyDataOrg.ingest.pydict import STAGE_HINTS
+
+    lowered = name.lower()
+    return next((stage for hint, stage in STAGE_HINTS
+                 if stage and hint in lowered), "")
+
+
+@functools.lru_cache(maxsize=64)
+def _problem(path: str, stage: str, mtime_ns: int, size: int) -> str:
+    try:
+        found = read_records(Path(path))
+    except Exception as exc:          # records are code: anything can fail
+        return f"not readable — {type(exc).__name__}: {exc}"
+    said = {_stage_of(name) for name in found}
+    if found and "" not in said and stage not in said:
+        return (f"not {stage} records — it holds "
+                + ", ".join(sorted(found)))
+    return ""
+
+
+def snapshot_problem(snapshot: Snapshot) -> str:
+    """Why *snapshot* cannot stand for its stage's records; ``""`` when it can.
+
+    It cannot when it does not run on its own (an import of a module that
+    was beside the original), or when every records dict in it names
+    another stage (``Synthesis_dict`` in a ``Catalysis_dict_…`` file). Read
+    once per version of the file.
+    """
+    stat = snapshot.path.stat()
+    return _problem(str(snapshot.path), snapshot.stage, stat.st_mtime_ns,
+                    stat.st_size)
+
+
+def _newest_sound(found: Sequence[Snapshot]
+                  ) -> Tuple[Optional[Snapshot], Dict[Path, str]]:
+    """The newest of *found* without a problem, and the newer ones passed
+    over with theirs."""
+    passed: Dict[Path, str] = {}
+    for snap in reversed(found):
+        problem = snapshot_problem(snap)
+        if not problem:
+            return snap, passed
+        passed[snap.path] = problem
+    return None, passed
+
+
+def current_snapshots(root: Union[str, Path],
+                      metadata_dir: str = METADATA_DIR) -> Dict[str, Snapshot]:
+    """The snapshot each stage reads: its newest sound one
+    (:func:`snapshot_problem`). A stage with none is left out."""
+    out = {}
+    for stage, found in snapshots(root, metadata_dir).items():
+        snap, _ = _newest_sound(found)
+        if snap is not None:
+            out[stage] = snap
+    return out
+
+
+def passed_over(root: Union[str, Path],
+                metadata_dir: str = METADATA_DIR) -> Dict[Path, str]:
+    """``{snapshot: why}`` for every snapshot newer than the one its stage
+    reads. Empty when each stage reads its newest."""
+    out: Dict[Path, str] = {}
+    for found in snapshots(root, metadata_dir).values():
+        out.update(_newest_sound(found)[1])
+    return out
+
+
 def latest_snapshots(root: Union[str, Path],
                      metadata_dir: str = METADATA_DIR) -> List[Path]:
-    """The newest snapshot of each stage — what the project should read.
+    """The snapshot of each stage the project should read: its newest sound
+    one (:func:`current_snapshots`; :func:`passed_over` lists the others).
 
     A ``MetaData/`` holding no dated snapshots at all is an ordinary project,
     and every ``*.py`` in it is returned instead.
     """
     root = Path(root).expanduser()
-    found = snapshots(root, metadata_dir)
-    if found:
-        return [found[stage][-1].path for stage in sorted(found)]
+    if snapshots(root, metadata_dir):
+        current = current_snapshots(root, metadata_dir)
+        return [current[stage].path for stage in sorted(current)]
     folder = root / metadata_dir
     return sorted(folder.glob("*.py")) if folder.is_dir() else []
 
@@ -376,6 +455,8 @@ class SyncPlan:
     current: Dict[str, Optional[Path]]
     targets: Dict[str, Path]
     origins: Dict[str, str] = field(default_factory=dict)
+    #: ``{snapshot: why}``: newer snapshots the comparison passed over.
+    passed: Dict[Path, str] = field(default_factory=dict)
 
     @property
     def needed(self) -> bool:
@@ -388,6 +469,8 @@ class SyncPlan:
             lines.append(f"  {diff.summary()}"
                          + (f"   [now: {current.name}]" if current else
                             "   [no snapshot yet]"))
+        for path, why in self.passed.items():
+            lines.append(f"  passed over {path.name}: {why}")
         if self.needed:
             lines.append("  would write: " + ", ".join(
                 p.name for s, p in self.targets.items() if self.diffs[s].any))
@@ -412,7 +495,8 @@ def snapshot_path(root: Union[str, Path], stage: str, tag: str, date: str,
 def plan_sync(root: Union[str, Path], source: RecordSource, *, tag: str,
               stages: Sequence[str] = (), today: Optional[str] = None,
               metadata_dir: str = METADATA_DIR) -> SyncPlan:
-    """Compare *source*'s records with the project's newest snapshots."""
+    """Compare *source*'s records with the snapshot each stage reads (its
+    newest sound one: :func:`current_snapshots`)."""
     if not re.fullmatch(r"[A-Za-z0-9]+", tag):
         raise ValueError(f"tag {tag!r}: letters and digits only")
     root = Path(root).expanduser()
@@ -420,10 +504,11 @@ def plan_sync(root: Union[str, Path], source: RecordSource, *, tag: str,
     date = today or _dt.date.today().strftime("%Y%m%d")
     existing = snapshots(root, metadata_dir)
 
-    texts, diffs, current, targets, origins = {}, {}, {}, {}, {}
+    texts, diffs, current, targets, origins, passed = {}, {}, {}, {}, {}, {}
     for stage in stages or source.stages():
         text = source.text(stage)
-        latest = existing.get(stage, [None])[-1]
+        latest, skipped = _newest_sound(existing.get(stage, []))
+        passed.update(skipped)
         old = read_records(latest.path) if latest else {}
         diffs[stage] = compare_records(stage, old, read_records(text))
         texts[stage] = text
@@ -431,7 +516,8 @@ def plan_sync(root: Union[str, Path], source: RecordSource, *, tag: str,
         targets[stage] = snapshot_path(root, stage, tag, date, metadata_dir)
         origins[stage] = source.files.get(stage, "")
     return SyncPlan(root=root, revision=revision, texts=texts, diffs=diffs,
-                    current=current, targets=targets, origins=origins)
+                    current=current, targets=targets, origins=origins,
+                    passed=passed)
 
 
 def write_snapshots(plan: SyncPlan, *, force: bool = False) -> List[Path]:
@@ -460,6 +546,7 @@ def write_snapshots(plan: SyncPlan, *, force: bool = False) -> List[Path]:
 
 __all__ = [
     "METADATA_DIR", "SNAPSHOT_RE", "Snapshot", "snapshots", "latest_snapshots",
+    "current_snapshots", "passed_over", "snapshot_problem",
     "read_records", "inline_imports", "RecordDiff", "compare_records",
     "Revision", "RecordSource", "FileSource", "GitSource",
     "SyncPlan", "snapshot_path", "plan_sync", "write_snapshots",

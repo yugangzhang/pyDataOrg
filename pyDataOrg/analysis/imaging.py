@@ -460,7 +460,9 @@ def measure_particles(labels: np.ndarray, nm_per_pixel: Optional[float], *,
                       min_diameter: float = 0.0,
                       max_diameter: float = np.inf,
                       min_circularity: float = 0.0,
-                      border_margin_px: int = 0) -> Tuple[np.ndarray, Dict[str, Any]]:
+                      border_margin_px: int = 0,
+                      exclude_labels: Sequence[int] = ()
+                      ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Measure labelled particles, returning diameters and what was rejected.
 
     Diameters are equivalent-circle diameters. Particles touching the frame
@@ -474,9 +476,13 @@ def measure_particles(labels: np.ndarray, nm_per_pixel: Optional[float], *,
     height, width = labels.shape
 
     diameters: List[float] = []
-    rejected = {"edge": 0, "size": 0, "shape": 0}
+    rejected = {"edge": 0, "size": 0, "shape": 0, "manual": 0}
+    excluded = set(exclude_labels)
 
     for region in regionprops(labels):
+        if region.label in excluded:
+            rejected["manual"] += 1
+            continue
         if border_margin_px > 0:
             min_row, min_col, max_row, max_col = region.bbox
             if (min_row < border_margin_px or min_col < border_margin_px
@@ -518,6 +524,7 @@ def size_from_image(image: np.ndarray, nm_per_pixel: Optional[float] = None, *,
                     min_diameter: float = 2.0, max_diameter: float = 200.0,
                     min_circularity: float = 0.6,
                     border_margin_px: int = 2,
+                    exclude_labels: Sequence[int] = (),
                     **segment_options) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Segment one image and measure its particles. **Kernel.**
 
@@ -540,7 +547,8 @@ def size_from_image(image: np.ndarray, nm_per_pixel: Optional[float] = None, *,
         image, min_area_px=int(max(min_area, 4)), **segment_options)
     diameters, rejected = measure_particles(
         labels, nm_per_pixel, min_diameter=low, max_diameter=high,
-        min_circularity=min_circularity, border_margin_px=border_margin_px)
+        min_circularity=min_circularity, border_margin_px=border_margin_px,
+        exclude_labels=exclude_labels)
 
     info = dict(seg_info)
     info.update({"n_particles": int(diameters.size),
@@ -648,6 +656,8 @@ def segment_micrograph(measurement, resolver, *, image_index: int = 0,
 # ---------------------------------------------------------------------------
 
 def particle_sizing_method(images, scales=None, names=None, *,
+                           include_images: Optional[Sequence[str]] = None,
+                           excluded_particles: Optional[Dict[str, Sequence[int]]] = None,
                            dark_particles: Optional[bool] = None,
                            nm_per_pixel: Optional[float] = None,
                            smooth_sigma: float = 1.0,
@@ -667,7 +677,9 @@ def particle_sizing_method(images, scales=None, names=None, *,
     :func:`read_micrograph` gives, or ``org.data(sample, "tem",
     lazy=True).load()``); *scales* the nm per pixel each file records (None
     for one that records none); *names* what to call each frame in the
-    per-image table. *nm_per_pixel* overrides every scale.
+    per-image table. *include_images*, when supplied, limits the analysis to
+    frames with those names. *excluded_particles* maps image names to label
+    IDs to omit. *nm_per_pixel* overrides every scale.
 
     All frames are pooled into one distribution rather than averaged per
     image: five fields of view of the same grid are five samples of one
@@ -678,19 +690,44 @@ def particle_sizing_method(images, scales=None, names=None, *,
     frames; on an uncalibrated one they would silently reject in the wrong
     units, so its diameters stay in pixels and say so.
     """
-    images = list(images)[:max_images]
+    images = list(images)
     if scales is None:
         scales = [None] * len(images)
+    else:
+        scales = list(scales)
     if names is None:
         names = [f"image {index}" for index in range(len(images))]
+    else:
+        names = list(names)
+    if not (len(images) == len(scales) == len(names)):
+        raise ValueError("images, scales, and names must have the same length")
     result = AnalysisResult(analysis="particle_sizing")
+    if include_images is not None:
+        included = set(include_images)
+        missing = included - set(names)
+        if missing:
+            return AnalysisResult.failure(
+                "particle_sizing",
+                "selected images are not available: " + ", ".join(sorted(missing)))
+        selected = [(image, scale, name)
+                    for image, scale, name in zip(images, scales, names)
+                    if name in included]
+        images = [row[0] for row in selected]
+        scales = [row[1] for row in selected]
+        names = [row[2] for row in selected]
+    if max_images is not None:
+        images, scales, names = (items[:max_images]
+                                 for items in (images, scales, names))
     if not images:
-        return AnalysisResult.failure("particle_sizing", "no images to size")
+        message = ("no selected images to size" if include_images is not None
+                   else "no images to size")
+        return AnalysisResult.failure("particle_sizing", message)
 
     all_diameters: List[np.ndarray] = []
     per_image: List[Dict[str, Any]] = []
     calibrations: List[float] = []
-    rejected_total = {"edge": 0, "size": 0, "shape": 0, "contrast": 0}
+    rejected_total = {"edge": 0, "size": 0, "shape": 0, "contrast": 0,
+                      "manual": 0}
 
     for image, recorded, name in zip(images, scales, names):
         image = np.asarray(image, dtype=float)
@@ -703,6 +740,7 @@ def particle_sizing_method(images, scales=None, names=None, *,
             image, scale, min_diameter=min_diameter_nm,
             max_diameter=max_diameter_nm, min_circularity=min_circularity,
             border_margin_px=border_margin_px,
+            exclude_labels=(excluded_particles or {}).get(str(name), ()),
             dark_particles=dark_particles, smooth_sigma=smooth_sigma,
             split_touching=split_touching, min_distance_px=min_distance_px,
             min_contrast_frac=min_contrast_frac, background_px=background_px,
@@ -723,6 +761,7 @@ def particle_sizing_method(images, scales=None, names=None, *,
             "min_distance_px": seg_info.get("min_distance_px"),
             "background_px": seg_info.get("background_px"),
             "dark_particles": seg_info.get("dark_particles"),
+            "n_excluded_manual": seg_info["rejected"]["manual"],
         })
 
     pooled = np.concatenate(all_diameters)
@@ -768,6 +807,7 @@ def particle_sizing_method(images, scales=None, names=None, *,
         "n_rejected_size": rejected_total["size"],
         "n_rejected_shape": rejected_total["shape"],
         "n_rejected_contrast": rejected_total["contrast"],
+        "n_excluded_manual": rejected_total["manual"],
         "per_image": per_image,
     })
     result.curves["diameters"] = pooled
@@ -806,6 +846,17 @@ def particle_sizing(measurement, resolver, **settings) -> AnalysisResult:
     paths = measurement.resolve(resolver)
     if not paths:
         return failure(f"No images resolve for {measurement.measurement_id}")
+    include_images = settings.get("include_images")
+    if include_images is not None:
+        included = set(include_images)
+        missing = included - {Path(path).name for path in paths}
+        if missing:
+            return failure("Selected images are not linked: "
+                           + ", ".join(sorted(missing)))
+        paths = [path for path in paths if Path(path).name in included]
+        if not paths:
+            return failure("No selected images resolve for "
+                           f"{measurement.measurement_id}")
     paths = paths[:settings.get("max_images")]
 
     try:

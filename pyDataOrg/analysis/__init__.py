@@ -45,6 +45,10 @@ class Analysis:
     # tuple). It makes its own figure when given no Axes, so a page or a
     # notebook can call it without knowing how many panels it has.
     plot: Optional[Callable[..., Any]] = None
+    # Settings picked by hand for one sample (the images it is sized from):
+    # never carried to another sample as the settings most results share,
+    # and kept when that sample is run again (Workbench.analyse_new).
+    per_sample: Tuple[str, ...] = ()
 
     def settings_for(self, options: Optional[Dict[str, Any]] = None, *,
                      strict: bool = False) -> Dict[str, Any]:
@@ -361,6 +365,7 @@ register_analysis(Analysis(
     description="Background flattened, Otsu threshold, watershed for "
                 "touching particles; calibrated to nm.",
     plot=_plot_sizes,
+    per_sample=("include_images", "excluded_particles"),
 ))
 
 register_analysis(Analysis(

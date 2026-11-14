@@ -1106,7 +1106,8 @@ class Workbench:
 
         Across samples, only settings this version of the analysis can run
         count (a co-worker's results, merged in, may have been made by
-        another); a sample's own are returned as kept.
+        another), and without those picked by hand for one sample
+        (:attr:`Analysis.per_sample`); a sample's own are returned as kept.
         """
         import json
         from collections import Counter
@@ -1130,6 +1131,9 @@ class Workbench:
             paths = [path for path in stored.resolve(self.resolver)
                      if Path(path).exists()]
             settings = _store.peek(paths[0]).get("settings") if paths else None
+            if settings and not sample_id and spec is not None:
+                settings = {k: v for k, v in settings.items()
+                            if k not in spec.per_sample}
             if settings and (sample_id or known is None or set(settings) <= known):
                 counts[json.dumps(settings, sort_keys=True)] += 1
         return json.loads(counts.most_common(1)[0][0]) if counts else {}
@@ -1234,7 +1238,14 @@ class Workbench:
         (:meth:`kept_analyses` does). Nothing is saved: call :meth:`save`.
         Returns ``{target: batch table}``; *progress* is called as
         ``progress(index, target, n_samples)``.
+
+        A sample kept with settings picked by hand for it
+        (:attr:`Analysis.per_sample`) runs again with its own.
         """
+        import json
+
+        import pandas as pd
+
         done = {}
         for index, target in enumerate(targets):
             key, modality = self._split(target)
@@ -1242,12 +1253,27 @@ class Workbench:
                 else self.new_samples(target)
             if progress is not None:
                 progress(index, target, len(ids))
-            if ids:                            # an empty list would mean all
-                done[target] = self.batch(
-                    key, ids, settings=self.kept_settings(key,
-                                                          modality=modality),
-                    modality=modality, overwrite=overwrite, verbose=False,
-                    link=link, write=write, folder=folder)
+            if not ids:                        # an empty list would mean all
+                continue
+            shared = self.kept_settings(key, modality=modality)
+            own = _analysis.get_analysis(key).per_sample if overwrite else ()
+            groups: Dict[str, Tuple[Dict[str, Any], List[str]]] = {}
+            for sample_id in ids:
+                settings = shared
+                if own:
+                    kept = self.kept_settings(key, sample_id, modality=modality)
+                    if any(kept.get(name) for name in own):
+                        settings = kept
+                groups.setdefault(json.dumps(settings, sort_keys=True,
+                                             default=str),
+                                  (settings, []))[1].append(sample_id)
+            tables = [self.batch(key, members, settings=settings,
+                                 modality=modality, overwrite=overwrite,
+                                 verbose=False, link=link, write=write,
+                                 folder=folder)
+                      for settings, members in groups.values()]
+            done[target] = (tables[0] if len(tables) == 1
+                            else pd.concat(tables, ignore_index=True))
         return done
 
     def keep_results(self, target: str,

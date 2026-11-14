@@ -61,6 +61,34 @@ def test_analyse_new_runs_exactly_the_new_samples(alloy):
         alloy.kept_settings("peak_fit", first[0])
 
 
+def test_settings_picked_for_one_sample_stay_its_own(tmp_path, monkeypatch):
+    """Picked by hand for one sample (TEM images): never the shared
+    settings, and kept when everything runs again."""
+    from pyDataOrg.analysis import get_analysis
+    from pyDataOrg.demo import build_showcase_project
+
+    root = build_showcase_project(tmp_path / "Demo", with_images=False,
+                                  with_tomography=False)
+    org = Organizer(root / "demo.json")
+    org.ingest("MetaData/Characterization_dict.py")
+    monkeypatch.setattr(get_analysis("peak_fit"), "per_sample", ("x_range",))
+    every = org.runnable(TARGET)
+    keep = dict(link=True, write=False, verbose=False, modality="waxs1d")
+    mine = {**WAXS, "x_range": (2.6, 3.5)}
+    org.batch("peak_fit", every[:1], settings=mine, **keep)
+    org.batch("peak_fit", every[1:2], settings={**WAXS, "x_range": (2.7, 3.4)},
+              **keep)
+    shared = org.kept_settings("peak_fit", modality="waxs1d")
+    assert "x_range" not in shared and shared["n_peaks"] == 2
+
+    done = org.analyse_new([TARGET], overwrite=True)[TARGET]
+    assert sorted(done["sample_id"]) == sorted(every)
+    assert org.kept_settings("peak_fit", every[0])["x_range"] == [2.6, 3.5]
+    assert org.kept_settings("peak_fit", every[1])["x_range"] == [2.7, 3.4]
+    assert org.kept_settings("peak_fit", every[2])["x_range"] == \
+        get_analysis("peak_fit").settings_for()["x_range"]
+
+
 def test_keep_results_loads_what_was_kept_with_the_same_settings(alloy):
     sample = alloy.runnable(TARGET)[0]
     done = alloy.keep_results(TARGET, sample,

@@ -6,8 +6,9 @@ import pytest
 
 from pyDataOrg import servers
 from pyDataOrg.snapshots import (
-    FileSource, GitSource, compare_records, inline_imports, latest_snapshots,
-    plan_sync, read_records, snapshots, write_snapshots,
+    FileSource, GitSource, compare_records, current_snapshots, inline_imports,
+    latest_snapshots, passed_over, plan_sync, read_records, snapshots,
+    write_snapshots,
 )
 
 
@@ -116,6 +117,38 @@ def test_latest_snapshots_of_an_ordinary_project_is_every_dict(tmp_path):
     (tmp_path / "MetaData").mkdir()
     (tmp_path / "MetaData" / "Synthesis_dict.py").write_text(RECORDS_V1)
     assert [p.name for p in latest_snapshots(tmp_path)] == ["Synthesis_dict.py"]
+
+
+def test_a_snapshot_that_does_not_stand_alone_is_passed_over(tmp_path):
+    """One copied by hand with its import, one stage's records under another
+    stage's name: the newest sound snapshot is read; nothing is edited."""
+    live = tmp_path / "live" / "Synthesis_dict.py"
+    live.parent.mkdir()
+    live.write_text(RECORDS_V1)
+    source = FileSource({"synthesis": live})
+    first = write_snapshots(plan_sync(tmp_path, source, tag="Demo",
+                                      today="20260101"))[0]
+    folder = tmp_path / "MetaData"
+    (folder / "Testing_dict_Demo_20260101.py").write_text(
+        RECORDS_V1.replace("Synthesis_dict", "Testing_dict"))
+    copied = folder / "Synthesis_dict_Demo_20260105.py"
+    copied.write_text(RECORDS_V2 + "from records.recent import RECENT\n")
+    misnamed = folder / "Testing_dict_Demo_20260106.py"
+    misnamed.write_text(RECORDS_V2)
+
+    assert latest_snapshots(tmp_path) == [first,
+                                          folder / "Testing_dict_Demo_20260101.py"]
+    assert {s: snap.path for s, snap in current_snapshots(tmp_path).items()} == \
+        {"synthesis": first, "testing": folder / "Testing_dict_Demo_20260101.py"}
+    why = passed_over(tmp_path)
+    assert set(why) == {copied, misnamed}
+    assert "ModuleNotFoundError" in why[copied]
+    assert why[misnamed] == "not testing records — it holds Synthesis_dict"
+
+    plan = plan_sync(tmp_path, source, tag="Demo", today="20260107")
+    assert not plan.needed and plan.current["synthesis"] == first
+    assert f"passed over {copied.name}" in plan.summary()
+    assert copied.read_text().endswith("import RECENT\n")       # left as it is
 
 
 def test_a_tag_must_be_plain(tmp_path):

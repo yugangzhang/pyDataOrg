@@ -19,7 +19,7 @@ import matplotlib.pyplot as plt                                    # noqa: E402
 from pyDataOrg.analysis import CurveMetrics, PeakFitResult      # noqa: E402
 from pyDataOrg.analysis import fit_peaks, measure_curve         # noqa: E402
 from pyDataOrg.analysis.imaging import (                        # noqa: E402
-    size_from_image, size_statistics,
+    measure_particles, size_from_image, size_statistics,
 )
 from pyDataOrg.viz.plots import (                               # noqa: E402
     plot_distribution, plot_fit, plot_marked_curve, plot_outlines, plot_series,
@@ -266,6 +266,23 @@ def test_size_from_image_measures_discs_in_nanometres():
     # 20 px at 0.5 nm/px is 10 nm.
     assert float(np.median(diameters)) == pytest.approx(10.0, rel=0.1)
     assert info["calibrated"] is True
+
+
+def test_measure_particles_can_exclude_selected_labels():
+    pytest.importorskip("skimage")
+    labels = np.zeros((40, 80), dtype=int)
+    yy, xx = np.ogrid[:40, :80]
+    labels[(yy - 20) ** 2 + (xx - 20) ** 2 <= 8 ** 2] = 1
+    labels[(yy - 20) ** 2 + (xx - 60) ** 2 <= 8 ** 2] = 2
+
+    all_diameters, _ = measure_particles(
+        labels, 1.0, border_margin_px=0)
+    kept_diameters, rejected = measure_particles(
+        labels, 1.0, border_margin_px=0, exclude_labels=[2])
+
+    assert len(all_diameters) == 2
+    assert kept_diameters.tolist() == [all_diameters[0]]
+    assert rejected["manual"] == 1
 
 
 def test_an_uncalibrated_image_comes_back_in_pixels():
