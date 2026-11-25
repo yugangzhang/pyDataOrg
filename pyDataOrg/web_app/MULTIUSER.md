@@ -87,6 +87,18 @@ one place and applies everywhere a path can be chosen — the sidebar folder
 picker, the "Browse server" option in the plotting tools, and the Data Manager's
 project create and load actions.
 
+## Who is on
+
+Behind a password the sidebar of every page lists who is signed in to this
+server — **👥 On now**, refreshed every minute — with a **Sign out** button.
+With accounts the name is the username; with the single shared password the
+form also asks for **Your name**. A reload keeps the sign-in (a cookie whose
+token rests on the password, or on the accounts: changing either signs everyone
+out). The same list is written to `$GUIHUB_PRESENCE/<port>.json` (default
+`~/.local/state/guihub/presence`) for a dashboard that shows several GUIs;
+`web_app/components/gui_presence.py` describes the format. `local` mode asks
+nothing and writes nothing.
+
 ## What this is *not* for
 
 Mapping one dataset onto different mount points on different machines is **not**

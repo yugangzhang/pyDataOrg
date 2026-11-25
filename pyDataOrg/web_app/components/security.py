@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Security and access-control helpers for the Streamlit web app."""
+"""Security and access-control helpers for the Streamlit web app.
+
+Signing in also says who you are: the shared-password form asks for your
+name, an account's name is its username, and the sidebar lists who else is on
+this GUI (:mod:`.gui_presence`). A sign-in survives a page reload through a
+cookie tied to the password (or, with accounts, to the account store).
+"""
 
 import hashlib
 import hmac
@@ -14,6 +20,7 @@ from pyDataOrg.core.access_config import (
     config_users as load_config_users,
     load_access_config,
 )
+from pyDataOrg.web_app.components import gui_presence
 
 
 ENV_SECURE_MODE = "PYDATAORG_SECURE_MODE"
@@ -91,6 +98,24 @@ def load_users() -> Dict[str, dict]:
                 if isinstance(cfg, dict):
                     users[str(name).strip().lower()] = cfg
     return users
+
+
+def _password_hash(cfg: dict) -> str:
+    """An account's password hash: ``password`` in the JSON store,
+    ``password_hash`` in the INI file."""
+    return str(cfg.get("password") or cfg.get("password_hash") or "").strip().lower()
+
+
+def accounts_tag(users: Dict[str, dict]) -> str:
+    """What a remembered accounts sign-in rests on: every account's name and
+    password hash, so changing the accounts ends the remembered sign-ins."""
+    return "\n".join(f"{name}:{_password_hash(cfg)}"
+                     for name, cfg in sorted(users.items()))
+
+
+def presence_app() -> str:
+    """The app's name in the list of who is on this GUI."""
+    return os.environ.get("PYDATAORG_APP", "").strip() or "pyDataOrg"
 
 
 def _user_roots(cfg: dict) -> List[Path]:
@@ -314,28 +339,35 @@ def require_authentication() -> None:
         st.error("Secure mode is enabled but no password was configured.")
         st.stop()
 
-    if (
-        st.session_state.get("org_auth_ok")
-        and st.session_state.get("org_auth_hash") == expected_hash
-    ):
+    # Signed in with a name this session, or by the cookie after a reload.
+    if gui_presence.restore(presence_app(), expected_hash):
+        st.session_state["org_auth_ok"] = True
+        st.session_state["org_auth_hash"] = expected_hash
         return
+    st.session_state.pop("org_auth_ok", None)
 
     st.warning("🔒 Password required")
     st.caption(f"Allowed folders: {format_allowed_roots()}")
 
     with st.form("pydataorg_auth_form", clear_on_submit=False):
+        name = st.text_input("Your name", max_chars=40, key="org_auth_name",
+                             placeholder="shown to the others on this GUI")
         password = st.text_input("Password", type="password", key="org_auth_password")
         submitted = st.form_submit_button("Unlock", type="primary")
 
     if submitted:
         provided_hash = hash_password(password or "")
-        if hmac.compare_digest(provided_hash, expected_hash):
+        if not gui_presence.clean_name(name):
+            st.session_state["org_auth_error"] = "Please type your name."
+        elif hmac.compare_digest(provided_hash, expected_hash):
             st.session_state["org_auth_ok"] = True
             st.session_state["org_auth_hash"] = expected_hash
             st.session_state["org_auth_error"] = ""
             st.session_state.pop("org_auth_password", None)
+            gui_presence.signed_in(name, presence_app(), expected_hash)
             st.rerun()
-        st.session_state["org_auth_error"] = "Invalid password."
+        else:
+            st.session_state["org_auth_error"] = "Invalid password."
 
     if st.session_state.get("org_auth_error"):
         st.error(st.session_state["org_auth_error"])
@@ -349,8 +381,17 @@ def _require_user_login() -> None:
 
     # Already authenticated this session and still a valid user? Let through.
     logged = st.session_state.get("org_user")
-    if logged and str(logged).strip().lower() in users:
+    if logged and str(logged).strip().lower() in users and gui_presence.me():
         return
+    # Signed in before a reload (the cookie), as an account that still exists?
+    name = gui_presence.restore(presence_app(), accounts_tag(users))
+    if name and name.strip().lower() in users:
+        st.session_state["org_user"] = name.strip().lower()
+        initialize_security_context()
+        return
+    if name:
+        gui_presence.sign_out(presence_app())
+    st.session_state.pop("org_user", None)
 
     st.warning("🔒 Sign in")
 
@@ -362,7 +403,7 @@ def _require_user_login() -> None:
     if submitted:
         key = str(username or "").strip().lower()
         cfg = users.get(key)
-        expected = str(cfg.get("password", "")).strip().lower() if cfg else ""
+        expected = _password_hash(cfg) if cfg else ""
         provided = hash_password(password or "")
         # Always run compare_digest (even when the user is unknown) so response
         # time does not reveal whether a username exists.
@@ -371,6 +412,7 @@ def _require_user_login() -> None:
             st.session_state["org_user"] = key
             st.session_state["org_login_error"] = ""
             st.session_state.pop("org_login_pass", None)
+            gui_presence.signed_in(key, presence_app(), accounts_tag(users))
             # Recompute allowed roots for the freshly logged-in user.
             initialize_security_context()
             st.rerun()
@@ -384,5 +426,6 @@ def _require_user_login() -> None:
 
 def logout() -> None:
     """Clear the current multi-user session."""
+    gui_presence.sign_out(presence_app())
     for k in ("org_user", "allowed_roots"):
         st.session_state.pop(k, None)

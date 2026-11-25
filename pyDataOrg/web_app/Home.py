@@ -45,12 +45,13 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+from pyDataOrg.web_app.components import gui_presence               # noqa: E402
 from pyDataOrg.web_app.components.floating_button import (         # noqa: E402
     floating_sidebar_toggle,
 )
 from pyDataOrg.web_app.components.security import (                # noqa: E402
     current_user, format_allowed_roots, initialize_security_context,
-    is_admin, require_authentication,
+    is_admin, presence_app, require_authentication,
 )
 from pyDataOrg.core.pathmap import display_path                    # noqa: E402
 from pyDataOrg.web_app.state import sidebar_status                 # noqa: E402
@@ -137,6 +138,8 @@ with st.sidebar:
             if identity:
                 role = "admin" if is_admin() else "user"
                 st.caption(f"Signed in as **{identity}** ({role})")
+            # 👥 who else is on this GUI, and Sign out (every page).
+            gui_presence.who_is_on(presence_app(), page=navigation.title)
             st.caption(f"🔒 Secure mode — allowed: `{format_allowed_roots()}`")
         else:
             st.caption("🔒 Restricted to `"
