@@ -82,7 +82,8 @@ def main_user():
 
 
 def main_secure(argv=None, prog: str = "dataorg gui"):
-    """Launch secure mode: ``dataorg gui [port] [password] [--app NAME]``."""
+    """Launch secure mode: ``dataorg gui [port] [password] [--app NAME]
+    [--ask]``."""
     parser = argparse.ArgumentParser(
         prog=prog,
         description=(
@@ -109,6 +110,11 @@ def main_secure(argv=None, prog: str = "dataorg gui"):
     parser.add_argument(
         "--local", action="store_true",
         help="This machine only (localhost), no password, no folder fence.")
+    parser.add_argument(
+        "--ask", action="store_true",
+        help="Turn on the Ask AI page behind the password (PYDATAORG_ASK=1): "
+             "the model runs on the account of whoever starts the GUI, so a "
+             "password-protected GUI does not ask unless told to.")
 
     args = parser.parse_args(argv)
     if args.app:
@@ -116,6 +122,8 @@ def main_secure(argv=None, prog: str = "dataorg gui"):
     if args.local:
         env = os.environ.copy()
         env["PYDATAORG_HOST"] = "127.0.0.1"
+        if args.ask:
+            env["PYDATAORG_ASK"] = "1"
         sys.exit(_launch_streamlit(_validate_port(args.port), env=env))
 
     try:
@@ -176,6 +184,8 @@ def main_secure(argv=None, prog: str = "dataorg gui"):
         env["PYDATAORG_CONFIG"] = str(config_path)
     if not multi_user:
         env["PYDATAORG_PASSWORD_HASH"] = _hash_password(password)
+    if args.ask:
+        env["PYDATAORG_ASK"] = "1"
 
     sys.exit(_launch_streamlit(port, env=env))
 

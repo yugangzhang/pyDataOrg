@@ -10,7 +10,9 @@ Run with::
 
 Sections:
 
-**Workflow** — the general pages: organise, explore, draw, analyse, compare.
+**Workflow** — the general pages: organise, explore, draw, analyse, compare
+— and, in the general app only, **Ask AI** (:mod:`pyDataOrg.ask`; off behind
+a password unless started with ``--ask``).
 
 **Tools** — standalone utilities that need no organizer.
 
@@ -101,6 +103,10 @@ general = {
         view("compare.py", "Compare", "📊"),
     ],
 }
+# Ask AI is the general app's own page: a project app (``--app``) keeps its
+# pages as they are, and may register its own Ask page.
+if app is None and (VIEWS / "ask.py").exists():
+    general["Workflow"].append(view("ask.py", "Ask AI", "💬"))
 
 sections = {}
 if app is not None:

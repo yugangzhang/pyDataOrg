@@ -179,3 +179,115 @@ def test_no_model_at_all_is_an_error(monkeypatch):
 def test_a_slow_tool_times_out():
     answer = ask.ask("?", "", backend=_fake("import time; time.sleep(5)"), timeout=0.5)
     assert "longer than" in answer.error
+
+
+# ---------------------------------------------------------------------------
+# A model behind an OpenAI-compatible endpoint (a local vLLM server, say)
+# ---------------------------------------------------------------------------
+
+def test_an_api_model_is_listed_first(monkeypatch, tmp_path):
+    config = tmp_path / "ask.json"
+    config.write_text(json.dumps({"models": [
+        {"tool": "api", "model": "local-model", "url": "http://127.0.0.1:8000/v1/",
+         "note": "local GPU"},
+        {"tool": "api", "model": "keyed", "url": "https://example.invalid/v1",
+         "key": "$NOT_SET_ANYWHERE"},
+        {"tool": "api", "model": "no-url", "url": "ftp://nowhere"}]}))
+    monkeypatch.setenv(ask.CONFIG_ENV, str(config))
+    first = ask.backends()[0]
+    assert (first.key, first.output, first.url) == ("api:local-model", "api",
+                                                    "http://127.0.0.1:8000/v1")
+    assert first.label == "api · local-model (local GPU)" and first.secret == ""
+    every = {b.key: b for b in ask.backends(include_missing=True)}
+    assert not every["api:keyed"].available            # its key is not set
+    assert not every["api:no-url"].available
+    assert "api:keyed" not in {b.key for b in ask.backends()}
+
+
+def test_the_config_falls_back_in_order(monkeypatch, tmp_path):
+    shared, last = tmp_path / "shared.json", tmp_path / "last.json"
+    last.write_text(json.dumps({"models": [{"tool": "api", "model": "last",
+                                            "url": "http://h/v1"}]}))
+    monkeypatch.delenv(ask.CONFIG_ENV)
+    monkeypatch.setattr(ask, "USER_CONFIGS",
+                        (str(tmp_path / "missing.json"), str(shared), str(last)))
+    assert ask.config_path() == last
+    shared.write_text(json.dumps({"models": [{"tool": "api", "model": "shared",
+                                              "url": "http://h/v1"}]}))
+    assert ask.config_path() == shared
+    assert ask.user_config()["models"][0]["model"] == "shared"
+    monkeypatch.setenv(ask.CONFIG_ENV, str(tmp_path / "named-but-missing.json"))
+    assert ask.user_config() == {}                     # a named file wins, even absent
+
+
+@pytest.fixture
+def server():
+    """A throwaway local endpoint: answers a chat completion with what it was
+    asked, or an error for the model called "broken"."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append({"path": self.path, "body": body,
+                         "auth": self.headers.get("Authorization", "")})
+            if body["model"] == "broken":
+                reply, code = {"error": {"message": "no such model"}}, 404
+            else:
+                asked = body["messages"][0]["content"]
+                reply, code = {"choices": [{"message": {
+                    "role": "assistant",
+                    "content": "saw S02" if "Full records of S02" in asked else "no"}}]}, 200
+            data = json.dumps(reply).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}/v1", seen
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_an_api_model_answers_from_the_records(org, server, monkeypatch):
+    url, seen = server
+    monkeypatch.setenv("TEST_ASK_KEY", "sekret")
+    backend = ask._api({"tool": "api", "model": "m", "url": url, "key": "$TEST_ASK_KEY"})
+    text = ask.organizer_context(org, question="S02?",
+                                 sections=ask.project_sections(org))
+    answer = ask.ask("S02?", text, backend=backend, samples=["S02"])
+    assert answer.error == "" and answer.text == "saw S02"
+    assert answer.backend == "api:m" and answer.model == "m"
+    assert seen[0]["path"] == "/v1/chat/completions"
+    assert seen[0]["auth"] == "Bearer sekret"
+    assert "sekret" not in json.dumps(answer.as_dict())
+
+
+def test_an_api_error_is_an_answer_not_an_exception(server):
+    url, _ = server
+    broken = ask._api({"tool": "api", "model": "broken", "url": url})
+    answer = ask.ask("?", "records", backend=broken)
+    assert answer.text == "" and "404" in answer.error and "no such model" in answer.error
+    gone = ask._api({"tool": "api", "model": "m", "url": "http://127.0.0.1:9/v1"})
+    answer = ask.ask("?", "records", backend=gone, timeout=5)
+    assert "could not be reached" in answer.error
+
+
+def test_the_project_sections_say_what_the_gui_shows(org):
+    sections = dict(ask.project_sections(org))
+    about = "\n".join(sections["The open project"])
+    assert "selected in the GUI: none" in about
+    linked = "\n".join(sections["Linked data, by technique"])
+    assert "fit: 1 links, 1 samples" in linked
+    text = ask.organizer_context(org, sections=ask.project_sections(org), max_chars=60_000)
+    assert len(text) <= 60_000 and "## The open project" in text

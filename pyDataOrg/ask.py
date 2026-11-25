@@ -13,11 +13,16 @@ the machine it runs on, for the user who runs it (:func:`backends`):
 ``claude``  Claude Code, all tools off
 ``gemini``  Gemini CLI, read-only (plan) mode
 ``ollama``  one backend per local model (``ollama list``), if its server runs
+            (``OLLAMA_HOST``, default ``127.0.0.1:5674``)
+``api``     a model behind an OpenAI-compatible HTTP(S) endpoint — a local
+            vLLM server, say — asked directly (no command-line tool, no
+            tools at all), listed in the user's config only
 ==========  ==============================================================
 
 Which models a user is offered is theirs to say, outside any repository, in
-``~/.config/pyDataOrg/ask.json`` (or the file ``PYDATAORG_ASK_CONFIG``
-names; :func:`user_config`)::
+the file ``PYDATAORG_ASK_CONFIG`` names, else the first that exists of
+``~/.config/pyDataOrg/ask.json``, ``~/.config/guihub/ask.json`` and
+``~/.config/pyCLEAR/ask.json`` (:data:`USER_CONFIGS`, :func:`user_config`)::
 
     {"models": [{"tool": "codex", "model": "<a model>"},
                 {"tool": "claude", "model": "<another>", "note": "fast"},
@@ -27,7 +32,14 @@ names; :func:`user_config`)::
 The models listed come first, the first the default, in place of that
 tool's own default; a ``command`` is any program that reads the prompt on
 stdin and writes the answer to stdout. ``env`` is passed to the tools,
-``$NAME`` taken from the environment (a key is named, never written).
+``$NAME`` taken from the environment (a key is named, never written). An
+``api`` model gives its endpoint, and where its key is (none for a local
+server)::
+
+    {"tool": "api", "model": "<a model>", "url": "http://127.0.0.1:8000/v1",
+     "key": "$<VARIABLE THE KEY IS IN>", "note": "<who answers>",
+     "wire": "chat" (POST url/chat/completions) or "responses" (url/responses),
+     "auth": "bearer" (Authorization: Bearer KEY), or the header the key goes in}
 
 The records go to the model as text (:func:`organizer_context`): the
 organizer's summary, what the caller adds about its project, one line per
@@ -37,7 +49,8 @@ in an empty temporary folder. Nothing is written to the records.
 
 A model bills the account of whoever runs the GUI, so asking is on for a
 local GUI and off on a shared, password-protected one unless its owner
-turns it on (``PYDATAORG_ASK=1``; :func:`enabled`).
+turns it on (``./run PORT PASSWORD --ask``, i.e. ``PYDATAORG_ASK=1``;
+:func:`enabled`).
 """
 
 from __future__ import annotations
@@ -51,6 +64,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -61,6 +77,12 @@ MODEL_ENV = "PYDATAORG_AI_MODEL"
 CONFIG_ENV = "PYDATAORG_ASK_CONFIG"
 #: The user's own list of models (see the module's docstring).
 USER_CONFIG = "~/.config/pyDataOrg/ask.json"
+#: Where the list is looked for, the first that exists, when
+#: ``PYDATAORG_ASK_CONFIG`` names none: this package's, then the shared
+#: lists other GUIs on the machine keep — one list can serve them all.
+USER_CONFIGS = (USER_CONFIG, "~/.config/guihub/ask.json", "~/.config/pyCLEAR/ask.json")
+#: Where ``ollama`` is asked when ``OLLAMA_HOST`` does not say.
+OLLAMA_HOST = "127.0.0.1:5674"
 #: A GUI started with any of these is shared (see
 #: :mod:`pyDataOrg.web_app.components.security`).
 PASSWORD_ENV = "PYDATAORG_PASSWORD_HASH"
@@ -95,8 +117,14 @@ class Backend:
     model: str = ""
     available: bool = True
     note: str = ""
-    output: str = "stdout"                     # "stdout" | "file"
+    output: str = "stdout"                     # "stdout" | "file" | "api"
     env: Dict[str, str] = field(default_factory=dict)
+    #: An ``api`` model: its endpoint, ``"chat"`` or ``"responses"``,
+    #: ``"bearer"`` or the key's header, and the key (never shown).
+    url: str = ""
+    wire: str = ""
+    auth: str = "bearer"
+    secret: str = field(default="", repr=False, compare=False)
 
     @property
     def label(self) -> str:
@@ -129,11 +157,23 @@ def codex_config() -> Dict[str, str]:
     return _top_level(home / "config.toml")
 
 
+def config_path() -> Optional[Path]:
+    """The user's ``ask.json``: the file ``PYDATAORG_ASK_CONFIG`` names,
+    else the first of :data:`USER_CONFIGS` that exists (None if none)."""
+    named = os.environ.get(CONFIG_ENV, "").strip()
+    if named:
+        return Path(named).expanduser()
+    return next((Path(p).expanduser() for p in USER_CONFIGS
+                 if Path(p).expanduser().is_file()), None)
+
+
 def user_config() -> Dict:
     """The user's own models and environment for asking (``ask.json``,
-    outside the repository): ``{"models": [...], "env": {...}}``, empty when
-    there is none or it cannot be read."""
-    path = Path(os.environ.get(CONFIG_ENV) or USER_CONFIG).expanduser()
+    outside the repository, :func:`config_path`): ``{"models": [...],
+    "env": {...}}``, empty when there is none or it cannot be read."""
+    path = config_path()
+    if path is None:
+        return {}
     try:
         found = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -193,6 +233,25 @@ def _gemini(model: str = "", note: str = "") -> Backend:
                    available=shutil.which("gemini") is not None)
 
 
+def _api(entry: Mapping) -> Backend:
+    """A model behind an OpenAI-compatible endpoint (see the module's
+    docstring); it is offered only with a model, an http(s) URL and, if
+    it names one, a key that is set."""
+    model, url = str(entry.get("model", "")), str(entry.get("url", "")).rstrip("/")
+    key = os.path.expandvars(str(entry.get("key", "")))
+    wire = "responses" if entry.get("wire") == "responses" else "chat"
+    auth = str(entry.get("auth") or "bearer")
+    auth = auth if re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,63}", auth) else "bearer"
+    known = "$" not in key
+    return Backend(f"api:{model}", "api", (), model=model,
+                   available=bool(model and url.startswith(("https://", "http://"))
+                                  and known),
+                   note=str(entry.get("note", ""))
+                   or (urllib.parse.urlsplit(url).hostname or ""),
+                   output="api", url=url, wire=wire, auth=auth,
+                   secret=key if known else "")
+
+
 _TOOLS = {"codex": _codex, "claude": _claude, "gemini": _gemini}
 
 
@@ -214,7 +273,9 @@ def _configured(config: Mapping) -> List[Backend]:
     for entry in config.get("models") or []:
         if not isinstance(entry, Mapping):
             continue
-        if entry.get("tool") == "command":
+        if entry.get("tool") == "api":
+            out.append(_api(entry))
+        elif entry.get("tool") == "command":
             found = _command(entry)
             if found is not None:
                 out.append(found)
@@ -225,23 +286,28 @@ def _configured(config: Mapping) -> List[Backend]:
 
 
 def _ollama() -> List[Backend]:
+    """One backend per model the local ollama server has (``OLLAMA_HOST``,
+    default :data:`OLLAMA_HOST`); none if it is not installed or not up."""
     if shutil.which("ollama") is None:
         return []
+    host = {"OLLAMA_HOST": os.environ.get("OLLAMA_HOST") or OLLAMA_HOST}
     try:
-        listed = subprocess.run(["ollama", "list"], capture_output=True, text=True, timeout=4)
+        listed = subprocess.run(["ollama", "list"], capture_output=True, text=True, timeout=4,
+                                env={**os.environ, **host})
     except (OSError, subprocess.SubprocessError):
         return []
     if listed.returncode != 0:
         return []
     names = [line.split()[0] for line in listed.stdout.splitlines()[1:] if line.strip()]
     return [Backend(f"ollama:{name}", "ollama", ("ollama", "run", name), model=name,
-                    note="local") for name in names]
+                    note="local", env=dict(host)) for name in names]
 
 
 def backends(*, include_missing: bool = False) -> List[Backend]:
     """The AI tools configured here, the default first: the models the user
-    listed (:func:`user_config`), then codex, claude, gemini — each tool's
-    own default unless the user listed models of it — and the local ollama
+    listed (:func:`user_config`; an ``api`` model, such as a local vLLM
+    server, among them), then codex, claude, gemini — each tool's own
+    default unless the user listed models of it — and the local ollama
     models; or first the one named by ``PYDATAORG_AI_DEFAULT``. Tools not
     installed are left out unless *include_missing*."""
     config = user_config()
@@ -390,6 +456,63 @@ def dossier(org, sample_id: str) -> str:
             + json.dumps(block, ensure_ascii=False, separators=(",", ":"), default=str))
 
 
+#: Linked folders named in :func:`project_sections`, at most.
+MAX_FOLDERS = 40
+
+
+def project_sections(org, *, max_folders: int = MAX_FOLDERS
+                     ) -> List[Tuple[str, List[str]]]:
+    """What a GUI shows about the open project, as *sections* for
+    :func:`organizer_context`: where its organizer is, the samples selected,
+    and its linked data — per technique how many links and samples, and the
+    folders they point to (at most *max_folders*, shown relative,
+    ``core.pathmap.display_path``). Never raises: a part that cannot be
+    read is left out."""
+    from pyDataOrg.core.pathmap import display_path
+
+    project = org.project
+    about = [f"- organizer: {project.config.name}"]
+    try:
+        about.append(f"- stored in: {display_path(project.store_path)}")
+    except Exception:
+        pass
+    basket = list(getattr(org, "basket", []) or [])
+    if basket:
+        shown = ", ".join(basket[:30]) + (f", … +{len(basket) - 30} more"
+                                          if len(basket) > 30 else "")
+        about.append(f"- selected in the GUI ({len(basket)}): {shown}")
+    else:
+        about.append("- selected in the GUI: none (every page acts on all samples)")
+    linked: List[str] = []
+    try:
+        rows = project.links_table()
+    except Exception:
+        rows = []
+    by_modality: Dict[str, Dict] = {}
+    for row in rows:
+        entry = by_modality.setdefault(str(row.get("modality", "?")),
+                                       {"links": 0, "samples": set(), "folders": []})
+        entry["links"] += 1
+        entry["samples"].add(str(row.get("sample_id", "")))
+        source = str(row.get("source", "") or "").split(";")[0].strip()
+        files = Path(source).suffix or any(c in source for c in "*?[")
+        folder = str(Path(source).parent) if files else source.rstrip("/\\")
+        if source and folder not in entry["folders"]:
+            entry["folders"].append(folder)
+    named = 0
+    for modality, entry in sorted(by_modality.items()):
+        linked.append(f"- {modality}: {entry['links']} links, "
+                      f"{len(entry['samples'])} samples")
+        for folder in entry["folders"]:
+            if named >= max_folders:
+                break
+            linked.append(f"  - {display_path(folder)}")
+            named += 1
+    if named >= max_folders:
+        linked.append(f"  (further folders left out; {max_folders} named)")
+    return [("The open project", about), ("Linked data, by technique", linked)]
+
+
 def organizer_context(org, *, question: str = "", table=None, columns: Sequence[str] = (),
                       sections: Sequence[Tuple[str, Sequence[str]]] = (),
                       title: str = "", max_chars: int = MAX_CONTEXT,
@@ -466,6 +589,68 @@ def prompt(question: str, records_text: str,
 # Asking
 # ---------------------------------------------------------------------------
 
+def _said(doc, wire: str) -> str:
+    """The answer's text in an endpoint's reply."""
+    if not isinstance(doc, dict):
+        return ""
+    if wire == "responses":
+        if isinstance(doc.get("output_text"), str):
+            return doc["output_text"]
+        return "\n".join(str(part.get("text", ""))
+                         for item in doc.get("output") or []
+                         if isinstance(item, dict) and item.get("type") == "message"
+                         for part in item.get("content") or []
+                         if isinstance(part, dict)
+                         and part.get("type") in ("output_text", "text"))
+    choices = doc.get("choices") or [{}]
+    content = (choices[0].get("message") or {}).get("content") \
+        if isinstance(choices[0], dict) else ""
+    if isinstance(content, list):
+        return "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+    return str(content or "")
+
+
+def _post(backend: Backend, text: str, timeout: float) -> Tuple[str, str]:
+    """``(answer, error)`` from an ``api`` model; its key is in neither."""
+    if backend.wire == "responses":
+        url, body = backend.url + "/responses", {"model": backend.model, "input": text}
+    else:
+        url, body = backend.url + "/chat/completions", {
+            "model": backend.model, "messages": [{"role": "user", "content": text}]}
+    headers = {"Content-Type": "application/json"}
+    if backend.secret:
+        headers.update({"Authorization": f"Bearer {backend.secret}"}
+                       if backend.auth.lower() == "bearer"
+                       else {backend.auth: backend.secret})
+    request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                     headers=headers, method="POST")
+
+    def hidden(said: str) -> str:
+        return said.replace(backend.secret, "…") if backend.secret else said
+
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as reply:
+            doc = json.loads(reply.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        try:
+            said = json.loads(error.read().decode("utf-8", "replace"))
+            said = said[0] if isinstance(said, list) and said else said
+            detail = (said.get("error") or {}).get("message", "") \
+                if isinstance(said, dict) else ""
+        except (ValueError, AttributeError, OSError):
+            detail = ""
+        detail = hidden(str(detail))
+        return "", (f"{backend.label} answered {error.code} {error.reason}"
+                    + (f": {detail[:300]}" if detail else ""))
+    except (urllib.error.URLError, OSError) as error:
+        return "", hidden(f"{backend.label} could not be reached: "
+                          f"{getattr(error, 'reason', error)}")
+    except ValueError:
+        return "", f"{backend.label} did not answer in JSON."
+    found = _said(doc, backend.wire).strip()
+    return found, "" if found else f"{backend.label} gave an empty answer."
+
+
 @dataclass
 class Answer:
     text: str
@@ -509,8 +694,18 @@ def ask(question: str, records_text: str, *, backend=None, timeout: float = 240,
     full = prompt(question, records_text, history, project=project, rules=rules)
     if chosen is None:
         return Answer("", str(backend or ""), "", 0.0, len(full),
-                      error="No AI model found here (codex, claude, gemini or ollama).",
+                      error="No AI model found here (none listed in ask.json, and no "
+                            "codex, claude, gemini or ollama).",
                       samples=list(samples), context=records_text)
+    if chosen.output == "api":
+        start = time.monotonic()
+        try:
+            text, error = _post(chosen, full, timeout)
+        except Exception as exc:                   # never raise, whatever the reply
+            text, error = "", f"{chosen.label} failed: {exc}"
+        return Answer(_home(text), chosen.key, chosen.model, time.monotonic() - start,
+                      len(full), error=_home(error), samples=list(samples),
+                      context=records_text)
     with tempfile.TemporaryDirectory(prefix="dataorg-ask-") as tmp:
         work = Path(tmp) / "work"
         work.mkdir()
@@ -542,6 +737,7 @@ def ask(question: str, records_text: str, *, backend=None, timeout: float = 240,
 
 
 __all__ = ["ASK_ENV", "DEFAULT_ENV", "MODEL_ENV", "CONFIG_ENV", "USER_CONFIG",
-           "MAX_NAMED", "MAX_CONTEXT", "RULES", "Backend", "codex_config", "user_config",
-           "backends", "enabled", "mentioned", "table_lines", "kept_values", "dossier",
-           "organizer_context", "prompt", "Answer", "ask"]
+           "USER_CONFIGS", "OLLAMA_HOST", "MAX_NAMED", "MAX_CONTEXT", "MAX_FOLDERS",
+           "RULES", "Backend", "codex_config", "config_path", "user_config", "backends",
+           "enabled", "mentioned", "table_lines", "kept_values", "dossier",
+           "project_sections", "organizer_context", "prompt", "Answer", "ask"]

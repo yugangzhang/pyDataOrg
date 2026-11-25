@@ -108,3 +108,19 @@ def test_main_user_sets_restricted_env(monkeypatch, tmp_path: Path):
     assert captured["env"]["PYDATAORG_USER_MODE"] == "1"
     assert captured["env"]["PYDATAORG_START_DIR"] == str(tmp_path.resolve())
     assert captured["env"]["PYDATAORG_ALLOWED_ROOTS"] == str(tmp_path.resolve())
+
+
+@pytest.mark.parametrize("extra, asked", [([], None), (["--ask"], "1")])
+def test_ask_is_on_behind_the_password_only_when_asked(monkeypatch, tmp_path,
+                                                        extra, asked):
+    captured = {}
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYDATAORG_ASK", raising=False)
+    monkeypatch.delenv("PYDATAORG_USERS_FILE", raising=False)
+    monkeypatch.setattr(app_cli, "_launch_streamlit",
+                        lambda port, env=None: captured.update(env=env) or 0)
+    with pytest.raises(SystemExit):
+        app_cli.main_secure(["6011", "pw", *extra])
+    assert captured["env"].get("PYDATAORG_ASK") == asked
+    assert captured["env"]["PYDATAORG_PASSWORD_HASH"]
+    assert "PYDATAORG_ASK" not in os.environ

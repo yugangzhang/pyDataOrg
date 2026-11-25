@@ -3,17 +3,22 @@
 # Launch the pyDataOrg web GUI (secure mode: port + password).
 #
 # Usage:
-#   ./run [PORT] [PASSWORD]
+#   ./run [PORT] [PASSWORD] [--ask]
 #
 # Examples:
 #   ./run 8800 secret        # port 8800, password "secret"
 #   ./run 8800               # port 8800, prompts for password
 #   ./run                    # default port, prompts for password
+#   ./run 8800 secret --ask  # also turn on the Ask AI page (PYDATAORG_ASK=1)
 #
 # Notes:
 #   - Secure mode locks the file browser to the launch dir + your home, plus
 #     any folders listed (os.pathsep-separated) in PYDATAORG_EXTRA_ROOTS, e.g.
 #       PYDATAORG_EXTRA_ROOTS=/mnt/instrument:/data/shared ./run 8800
+#   - Ask AI (a question about the open project, answered by a model; local
+#     vLLM first) is off behind a password unless --ask is given: the model
+#     runs on the account of whoever starts the GUI. Models are listed in
+#     ~/.config/pyDataOrg/ask.json (else ~/.config/guihub/ask.json).
 #   - Open the printed URL in a browser and enter the password.
 #   - Stop with Ctrl-C.
 

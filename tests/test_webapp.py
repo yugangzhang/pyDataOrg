@@ -856,3 +856,35 @@ def test_the_general_app_loads_no_plugin(monkeypatch):
     assert not app.exception, _why(app)
     assert [t.value for t in app.title] == ["🔬 pyDataOrg"]
     assert not loaded
+
+
+# ---------------------------------------------------------------------------
+# Ask AI (the general app's own page)
+# ---------------------------------------------------------------------------
+
+def test_ask_is_off_behind_a_password_and_says_how_to_turn_it_on(workbench,
+                                                                  monkeypatch):
+    monkeypatch.delenv("PYDATAORG_ASK", raising=False)
+    monkeypatch.setenv("PYDATAORG_PASSWORD_HASH", "x")
+    app = page("ask.py", workbench)
+    app.run()
+    assert_clean(app, "ask off")
+    assert any("--ask" in item.value for item in app.info)
+
+
+def test_ask_answers_from_the_open_project(workbench, monkeypatch):
+    import sys
+
+    from pyDataOrg import ask
+
+    monkeypatch.setenv("PYDATAORG_ASK", "1")
+    fake = ask.Backend("command:fake", "fake", (sys.executable, "-c",
+                       "import sys; t = sys.stdin.read(); "
+                       "print('saw it' if 'The open project' in t "
+                       "and 'Full records of Sample000002' in t else 'no')"))
+    app = page("ask.py", workbench, org_ask_backends=[fake])
+    app.run()
+    assert_clean(app, "ask on")
+    app.chat_input[0].set_value("What is Sample000002?").run()
+    assert_clean(app, "ask answered")
+    assert any("saw it" in item.value for item in app.markdown)
