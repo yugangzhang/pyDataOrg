@@ -17,6 +17,7 @@
 > | `azimuthal_average(image)`, `radius_to_q`, `weighted_mean` | — (reductions that used to hide inside plots) |
 > | `fit_spheres(q, y, background, …)` ← `sphere_intensity(q, R, s)`, `sphere_amplitude(x)` | — (a project registers its own SAXS analysis on them) |
 > | `median_curve(xs, ys)` | — (several curves as one: spots, repeats) |
+> | `on_grid(x, y, grid, scale=)`, `curve_distances(Y)`, `combine_distances(D1, D2, weights=)`, `group_curves(D, k, order=)`, `typical(D, labels)`, `spread_out(D, n)` | — (which runs went the same way: shapes on one grid, groups, picks) |
 > | `plot_fit`, `plot_distribution`, `plot_outlines`, `plot_series`, `plot_marked_curve`, `plot_image` | `plot_peak_fit`, `plot_size_distribution`, `plot_segmentation`, `plot_spectra`, `plot_endpoint_spectrum` |
 >
 > **Analysing and drawing are never one function.** An analysis returns a

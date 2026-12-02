@@ -405,6 +405,13 @@ from pyDataOrg.analysis.profiles import (                          # noqa: E402
 from pyDataOrg.analysis.spheres import (                           # noqa: E402
     SphereFit, fit_spheres, sphere_amplitude, sphere_intensity, tabulated_profile,
 )
+from pyDataOrg.analysis.shapes import (                            # noqa: E402
+    combine_distances, curve_distances, group_curves, local_linear, on_grid,
+    settle_time, spread_out, typical, warp_to,
+)
+from pyDataOrg.analysis.scattering import (                        # noqa: E402
+    guinier, guinier_series, invariant, window_mean,
+)
 
 __all__ = [
     "Analysis", "ANALYSIS_REGISTRY", "AnalysisResult",
@@ -421,6 +428,9 @@ __all__ = [
     "radius_to_two_theta", "weighted_mean",
     "sphere_amplitude", "sphere_intensity", "tabulated_profile", "fit_spheres",
     "SphereFit",
+    "on_grid", "curve_distances", "combine_distances", "group_curves",
+    "typical", "spread_out", "settle_time", "local_linear", "warp_to",
+    "invariant", "window_mean", "guinier", "guinier_series",
     # the one-frame segmentation adapter, for checking before sizing
     "segment_micrograph", "Segmentation",
 ]
